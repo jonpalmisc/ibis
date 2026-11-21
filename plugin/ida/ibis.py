@@ -15,6 +15,7 @@ import ida_loader
 import ida_name
 import ida_segment
 import ida_strlist
+import ida_ua
 import ida_xref
 
 IBIS_PATH = Path(__file__).resolve().parent.parent.parent / "src"
@@ -58,18 +59,19 @@ def string_info_decode(info: ida_strlist.string_info_t) -> str | None:
     return None
 
 
-def strings_containing(pattern: str) -> Iterator[ida_strlist.string_info_t]:
+def decoded_strings() -> Iterator[tuple[ida_strlist.string_info_t, str]]:
     info = ida_strlist.string_info_t()
 
     for i in range(ida_strlist.get_strlist_qty()):
-        if not ida_strlist.get_strlist_item(info, i):
-            continue
+        if ida_strlist.get_strlist_item(info, i) and (text := string_info_decode(info)):
+            yield info, text
+            info = ida_strlist.string_info_t()
 
-        decoded = string_info_decode(info)
-        if decoded and pattern in decoded:
+
+def strings_containing(pattern: str) -> Iterator[ida_strlist.string_info_t]:
+    for info, text in decoded_strings():
+        if pattern in text:
             yield info
-
-            info = ida_strlist.string_info_t()  # New info object for next iteration.
 
 
 def xrefs_to(ea: int) -> Iterator[ida_xref.xrefblk_t]:
@@ -81,6 +83,20 @@ def xrefs_to(ea: int) -> Iterator[ida_xref.xrefblk_t]:
 
         while xref.next_to():
             yield xref
+
+
+def xrefs_from(ea: int) -> Iterator[ida_xref.xrefblk_t]:
+    xref = ida_xref.xrefblk_t()
+
+    if xref.first_from(ea, ida_xref.XREF_ALL):
+        yield xref
+
+        while xref.next_from():
+            yield xref
+
+
+def xref_target(ea: int, kind: int) -> int | None:
+    return next((xref.to for xref in xrefs_from(ea) if xref.type == kind), None)
 
 
 def set_name_from_str_xref(name: str, pattern: str) -> ida_funcs.func_t | None:
@@ -95,6 +111,167 @@ def set_name_from_str_xref(name: str, pattern: str) -> ida_funcs.func_t | None:
 
     ida_name.set_name(func.start_ea, name)
     return func
+
+
+# These strings point to functions with stack checks, not to the failure routine itself.
+STACK_CHECK_ANCHORS = (
+    "image %p: bdev %p type %c%c%c%c offset 0x%llx len 0x%x\n",
+    "dcs_get_memory_info",
+    "dcs_change_freq",
+)
+
+
+def decode(ea: int) -> ida_ua.insn_t | None:
+    insn = ida_ua.insn_t()
+    return insn if ida_ua.decode_insn(insn, ea) else None
+
+
+def guard_before_compare(func: ida_funcs.func_t, ea: int) -> int | None:
+    cmp = decode(ea)
+    if not cmp:
+        return None
+
+    mnem = cmp.get_canon_mnem()
+    if mnem not in ("CMP", "SUBS"):
+        return None
+
+    first = 0 if mnem == "CMP" else 1
+    left, right = cmp.ops[first], cmp.ops[first + 1]
+    if any(
+        op.type != ida_ua.o_reg or op.dtype != ida_ua.dt_qword for op in (left, right)
+    ):
+        return None
+
+    pending = {left.reg, right.reg}
+    bases = {ida_idp.str2reg("SP"), ida_idp.str2reg("X29")}
+    if len(pending) != 2 or pending & bases:
+        return None
+
+    # Trace both compare operands back to their loads: one from the frame and one
+    # with a data read xref. Skip address setup only if it cannot clobber either value.
+    guard = None
+    has_stack_load = False
+    for _ in range(4):
+        ea = ida_bytes.prev_head(ea, 0)
+        if ea == ida_idaapi.BADADDR or not ida_funcs.func_contains(func, ea):
+            return None
+
+        insn = decode(ea)
+        if not insn:
+            return None
+
+        mnem = ida_ua.print_insn_mnem(ea)
+        dest = insn.ops[0]
+        if mnem in ("ADR", "ADRP", "ADRL", "ADD") and dest.reg not in pending | bases:
+            continue
+
+        if (
+            mnem not in ("LDR", "LDUR")
+            or dest.type != ida_ua.o_reg
+            or dest.dtype != ida_ua.dt_qword
+            or dest.reg not in pending
+        ):
+            return None
+
+        pending.remove(dest.reg)
+
+        source = insn.ops[1]
+        if source.type == ida_ua.o_displ and source.reg in bases:
+            has_stack_load = True
+        else:
+            guard = xref_target(ea, ida_xref.dr_R)
+
+        if not pending:
+            break
+
+    if pending or guard is None or not has_stack_load or guard % 8:
+        return None
+
+    seg = ida_segment.getseg(guard)
+    if not seg or not seg.perm & ida_segment.SEGPERM_WRITE:
+        return None
+
+    return guard
+
+
+def stack_check_at(func: ida_funcs.func_t, branch: int) -> tuple[int, int] | None:
+    # A mismatch jumps to a call in the epilogue. A match falls through to a return.
+    if ida_ua.print_insn_mnem(branch) != "B.NE":
+        return None
+
+    call = xref_target(branch, ida_xref.fl_JN)
+    if call is None or not ida_funcs.func_contains(func, call):
+        return None
+
+    target = xref_target(call, ida_xref.fl_CN)
+    fail = ida_funcs.get_func(target) if target is not None else None
+    if not fail or fail.start_ea != target or target == func.start_ea:
+        return None
+
+    guard = guard_before_compare(func, branch - 4)
+    if guard is None:
+        return None
+
+    ea = branch
+    for _ in range(16):
+        ea = xref_target(ea, ida_xref.fl_F)
+        if ea is None or ea == call or not ida_funcs.func_contains(func, ea):
+            break
+
+        if ida_ua.print_insn_mnem(ea) in ("RET", "RETAA", "RETAB"):
+            return guard, target
+
+    return None
+
+
+def referring_functions(ea: int, kind: int) -> set[int]:
+    return {
+        func.start_ea
+        for ref in xrefs_to(ea)
+        if ref.type == kind and (func := ida_funcs.get_func(ref.frm))
+    }
+
+
+def stack_check_anchor_functions() -> set[int]:
+    # Use IDA's string list and xrefs to avoid scanning the entire text segment.
+    strings = {anchor: [] for anchor in STACK_CHECK_ANCHORS}
+    for info, text in decoded_strings():
+        if text in strings:
+            strings[text].append(info.ea)
+
+    starts = set()
+    for addresses in strings.values():
+        if len(addresses) == 1:
+            functions = referring_functions(addresses[0], ida_xref.dr_O)
+            if len(functions) == 1:
+                starts.update(functions)
+
+    return starts
+
+
+def find_stack_check() -> tuple[int, int] | None:
+    candidates = set()
+    for start in stack_check_anchor_functions():
+        func = ida_funcs.get_func(start)
+        items = ida_funcs.func_item_iterator_t()
+        if not func or not items.set(func):
+            continue
+
+        for ea in items.code_items():
+            if pair := stack_check_at(func, ea):
+                candidates.add(pair)
+
+    if len(candidates) != 1:
+        return None
+
+    # A popular call target is not enough. Its callers should also read this guard.
+    guard, fail = candidates.pop()
+    callers = referring_functions(fail, ida_xref.fl_CN)
+    readers = referring_functions(guard, ida_xref.dr_R)
+    if len(callers & readers) >= 16:
+        return guard, fail
+
+    return None
 
 
 class PostProcessHook(ida_idp.IDB_Hooks):
@@ -113,6 +290,14 @@ class PostProcessHook(ida_idp.IDB_Hooks):
             for name, needle in UNIQUE_STR_XREFS.items():
                 set_name_from_str_xref(name, needle)
 
+        except Exception:
+            report_exception(POST_ANALYZE_FAIL_MESSAGE)
+
+        try:
+            if pair := find_stack_check():
+                guard, fail = pair
+                ida_name.set_name(guard, "stack_chk_guard")
+                ida_name.set_name(fail, "stack_chk_fail")
         except Exception:
             report_exception(POST_ANALYZE_FAIL_MESSAGE)
 
